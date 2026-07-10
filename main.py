@@ -788,32 +788,20 @@ def _elastic_per_handle_y(ease_mode):
     return (1.0 - base_y) if ease_mode == 'EASE_IN' else base_y
 
 
-def _apply_elastic_to_segment(fc, k0, k1, amplitude, period, ease_mode='EASE_OUT'):
-    """Apply elastic ease out to keyframe segment using ELASTIC interpolation."""
-    f0, v0 = k0.co[0], k0.co[1]
-    f1, v1 = k1.co[0], k1.co[1]
+def _apply_elastic_to_segment(k0, k1, amplitude, period, ease_mode='EASE_OUT'):
+    """Apply elastic interpolation to the segment starting at k0."""
+    f0 = k0.co[0]
+    f1 = k1.co[0]
     df = f1 - f0
-    dv = v1 - v0
     if abs(df) < 1e-8:
         return False
 
-    # Remove existing keys strictly between k0 and k1
-    existing = [kp for kp in fc.keyframe_points if f0 < kp.co[0] < f1]
-    for kp in reversed(existing):
-        try:
-            fc.keyframe_points.remove(kp)
-        except Exception:
-            pass
-
-    # Set keyframe interpolation to ELASTIC and apply parameters
     try:
         k0.interpolation = 'ELASTIC'
         k0.easing = 'EASE_IN' if ease_mode == 'EASE_IN' else 'EASE_OUT'
         k0.amplitude = amplitude
         k0.period = period * df
-        k1.interpolation = 'ELASTIC'
     except Exception:
-        # Fallback if ELASTIC is not supported
         return False
 
     return True
@@ -960,93 +948,66 @@ def _clamp01(x):
     return max(0.0, min(1.0, x))
 
 def _focused_curve_item(context, selected_items):
-    if not selected_items:
+    keyed_items = [item for item in selected_items if item[1]]
+    if not keyed_items:
         return None
     active_fc = getattr(context, "active_editable_fcurve", None)
     if active_fc is not None:
-        for item in selected_items:
+        for item in keyed_items:
             if item[0] == active_fc:
                 return item
-    return selected_items[0]
+    return keyed_items[0]
 
 
-def _focused_segment(context, selected_items):
-    item = _focused_curve_item(context, selected_items)
-    if item is None:
-        return None
-
-    fc, sel_keys, all_keys = item
-    key_source = list(sel_keys) if len(sel_keys) >= 2 else list(all_keys)
-    if len(key_source) < 2:
-        return None
-
-    key_source.sort(key=lambda kp: kp.co[0])
-    frame_now = context.scene.frame_current
-    pair = None
-    for i in range(len(key_source) - 1):
-        a = key_source[i]
-        b = key_source[i + 1]
-        if a.co[0] <= frame_now <= b.co[0]:
-            pair = (a, b)
-            break
-    if pair is None:
-        pair = (key_source[0], key_source[1])
-
-    k0, k1 = pair
-    f0, v0 = k0.co[0], k0.co[1]
-    f1, v1 = k1.co[0], k1.co[1]
-    df = f1 - f0
-    dv = v1 - v0
-    if abs(df) < 1e-8:
-        return None
-    if abs(dv) < 1e-8:
-        dv = 1.0
-
-    def to_norm(pt):
-        return ((pt[0] - f0) / df, (pt[1] - v0) / dv)
-
-    c1 = to_norm(k0.handle_right)
-    c2 = to_norm(k1.handle_left)
-    return {
-        "fc": fc,
-        "k0": k0,
-        "k1": k1,
-        "f0": f0,
-        "v0": v0,
-        "df": df,
-        "dv": dv,
-        "c1": c1,
-        "c2": c2,
-    }
-
-
-def _segment_from_selected_key(context, selected_items):
-    item = _focused_curve_item(context, selected_items)
-    if item is None:
-        return None
-
-    fc, sel_keys, all_keys = item
-    if not sel_keys:
-        return None
-
+def _selected_segment_pairs(all_keys, selected_keys):
+    """Return target segments for one F-curve using grouped key selection."""
     key_sorted = sorted(all_keys, key=lambda kp: kp.co[0])
-    key_pos = {id(kp): i for i, kp in enumerate(key_sorted)}
-    frame_now = context.scene.frame_current
+    selected_ids = {id(kp) for kp in selected_keys}
+    selected_indices = [i for i, kp in enumerate(key_sorted) if id(kp) in selected_ids]
 
-    # If exactly two keys are selected, use them as the segment.
-    if len(sel_keys) == 2:
-        k0, k1 = sorted(sel_keys, key=lambda kp: kp.co[0])
-    else:
-        # Otherwise, pick the selected key closest to current frame and its successor.
-        cur = min(sel_keys, key=lambda kp: abs(kp.co[0] - frame_now))
-        idx = key_pos.get(id(cur), -1)
-        if idx < 0 or idx >= len(key_sorted) - 1:
-            return None
-        k0, k1 = cur, key_sorted[idx + 1]
+    group_start = 0
+    while group_start < len(selected_indices):
+        group_end = group_start
+        while (
+            group_end + 1 < len(selected_indices)
+            and selected_indices[group_end + 1] == selected_indices[group_end] + 1
+        ):
+            group_end += 1
 
-    if k1.co[0] <= k0.co[0]:
+        first = selected_indices[group_start]
+        last = selected_indices[group_end]
+        if first == last:
+            segment_indices = (first,) if first + 1 < len(key_sorted) else ()
+        else:
+            segment_indices = range(first, last)
+
+        for i in segment_indices:
+            k0, k1 = key_sorted[i], key_sorted[i + 1]
+            if k1.co[0] > k0.co[0]:
+                yield k0, k1
+
+        group_start = group_end + 1
+
+
+def _selected_segment_info(context, selected_items):
+    item = _focused_curve_item(context, selected_items)
+    if item is None:
         return None
 
+    fc, selected_keys, all_keys = item
+    pairs = list(_selected_segment_pairs(all_keys, selected_keys))
+    if not pairs:
+        return None
+
+    frame_now = context.scene.frame_current
+
+    def distance_to_segment(pair):
+        f0, f1 = pair[0].co[0], pair[1].co[0]
+        if f0 <= frame_now <= f1:
+            return (0.0, abs((f0 + f1) * 0.5 - frame_now))
+        return (min(abs(frame_now - f0), abs(frame_now - f1)), 0.0)
+
+    k0, k1 = min(pairs, key=distance_to_segment)
     f0, v0 = k0.co[0], k0.co[1]
     f1, v1 = k1.co[0], k1.co[1]
     df = f1 - f0
@@ -1183,17 +1144,9 @@ def _invoke_overlay_button(context, op, kwargs, shift=False):
 
 
 def _iter_selected_segments(context):
-    selected_items = _selected_fcurves_with_selected_keys(context)
-    for fc, sel_keys, all_keys in selected_items:
-        if not sel_keys:
-            continue
-        key_sorted = sorted(all_keys, key=lambda kp: kp.co[0])
-        selected_ids = {id(kp) for kp in sel_keys}
-        for i, kp in enumerate(key_sorted[:-1]):
-            if id(kp) in selected_ids:
-                nxt = key_sorted[i + 1]
-                if nxt.co[0] > kp.co[0]:
-                    yield fc, kp, nxt
+    for fc, selected_keys, all_keys in _selected_fcurves_with_selected_keys(context):
+        for k0, k1 in _selected_segment_pairs(all_keys, selected_keys):
+            yield fc, k0, k1
 
 
 def _apply_editor_curve_to_segment(k0, k1, h1x, h1y, h2x, h2y):
@@ -1205,7 +1158,6 @@ def _apply_editor_curve_to_segment(k0, k1, h1x, h1y, h2x, h2y):
         return False
 
     k0.interpolation = 'BEZIER'
-    k1.interpolation = 'BEZIER'
     k0.handle_right_type = 'FREE'
     k1.handle_left_type = 'FREE'
     h1x, h1y = _constrain_handle("h1", h1x, h1y)
@@ -1220,10 +1172,8 @@ def _focused_curve_info(context, selected_items):
     if item is None:
         return None
 
-    fc, sel_keys, all_keys = item
-    key_source = sel_keys if sel_keys else all_keys
-    frames = [kp.co[0] for kp in key_source]
-    values = [kp.co[1] for kp in key_source]
+    fc, selected_keys, all_keys = item
+    target_pairs = list(_selected_segment_pairs(all_keys, selected_keys))
     frame_now = context.scene.frame_current
     try:
         eval_now = fc.evaluate(frame_now)
@@ -1234,9 +1184,8 @@ def _focused_curve_info(context, selected_items):
         "name": f"{fc.data_path}[{fc.array_index}]",
         "group": fc.group.name if fc.group else "None",
         "keys_total": len(all_keys),
-        "keys_selected": len(sel_keys),
-        "frame_span": (min(frames), max(frames)) if frames else None,
-        "value_span": (min(values), max(values)) if values else None,
+        "keys_selected": len(selected_keys),
+        "target_frames": [(k0.co[0], k1.co[0]) for k0, k1 in target_pairs],
         "eval_now": eval_now,
         "modifiers": len(fc.modifiers),
         "extrapolation": fc.extrapolation,
@@ -1819,50 +1768,72 @@ def draw_editor_sidebar():
             "id": apply_token,
         })
 
-    # Focused curve details (active selected curve if available).
-    info = _focused_curve_info(ctx, selected_items)
-    if wm.tlfc_show_info and side_has_space and info:
-        info_size = 10
-        info_step = 14
-        info_lines = [
-            "{}: {}".format(_t(wm, 'info.selected', 'Selected'), info['name']),
-            "{}: {} | {}: {} | {}: {}".format(
-                _t(wm, 'info.group', 'Group'),
-                info['group'],
-                _t(wm, 'info.mods', 'Mods'),
-                info['modifiers'],
-                _t(wm, 'info.extrap', 'Extrap'),
-                info['extrapolation'],
-            ),
-            "{}: {} {} / {} {}".format(
-                _t(wm, 'info.keys', 'Keys'),
-                info['keys_selected'],
-                _t(wm, 'info.selected_short', 'selected'),
-                info['keys_total'],
-                _t(wm, 'info.total', 'total'),
-            ),
-        ]
-        if info["frame_span"]:
-            fs0, fs1 = info["frame_span"]
-            info_lines.append("{}: {:.2f} -> {:.2f}".format(_t(wm, 'info.frame_span', 'Frame span'), fs0, fs1))
-        if info["value_span"]:
-            vs0, vs1 = info["value_span"]
-            info_lines.append("{}: {:.4f} -> {:.4f}".format(_t(wm, 'info.value_span', 'Value span'), vs0, vs1))
-        if info["eval_now"] is not None:
-            info_lines.append("{}: {:.4f}".format(_t(wm, 'info.value_now', 'Value @ current frame'), info['eval_now']))
+    if wm.tlfc_show_info and side_has_space:
+        info = _focused_curve_info(ctx, selected_items)
+        info_x = x0 + 10
+        info_w = max(60.0, sx1 - info_x - 8)
+        if info:
+            target_counts = [
+                sum(1 for _pair in _selected_segment_pairs(all_keys, selected_keys))
+                for _fc, selected_keys, all_keys in selected_items
+            ]
+            target_segments = sum(target_counts)
+            target_channels = sum(count > 0 for count in target_counts)
+            target_frames = [
+                " -> ".join("{:.6f}".format(frame).rstrip("0").rstrip(".") for frame in pair)
+                for pair in info["target_frames"]
+            ]
 
-        y = sy0 - 16
-        info_x = x0 + 10
-        info_w = max(60.0, sx1 - info_x - 8)
-        for line in info_lines:
-            _draw_text_clipped_left(info_x, y, info_w, line, size=info_size, color=C["info_text"], pad=2)
-            y -= info_step
-        _draw_text_clipped_left(info_x, y0 + 4, info_w, "{}: {}".format(_t(wm, 'info.curves', 'Curves'), len(selected_items)), size=info_size, color=C["info_footer_text"], pad=2)
-    elif wm.tlfc_show_info and side_has_space:
-        info_x = x0 + 10
-        info_w = max(60.0, sx1 - info_x - 8)
-        info_size = 14
-        _draw_text_clipped_left(info_x, sy0 - 16, info_w, _t(wm, "info.no_selected_keys", "No selected keys."), size=info_size, color=C["info_empty_text"], pad=2)
+            info_size = 10
+            info_step = 14
+            info_lines = [
+                "{}: {}".format(_t(wm, 'info.focused_channel', 'Focused channel'), info['name']),
+                "{}: {} | {}: {} | {}: {}".format(
+                    _t(wm, 'info.group', 'Group'),
+                    info['group'],
+                    _t(wm, 'info.mods', 'Mods'),
+                    info['modifiers'],
+                    _t(wm, 'info.extrap', 'Extrap'),
+                    info['extrapolation'],
+                ),
+                "{}: {} / {}".format(
+                    _t(wm, 'info.selected_keys', 'Selected keys'),
+                    info['keys_selected'],
+                    info['keys_total'],
+                ),
+                "{}: {}".format(
+                    _t(wm, 'info.target_segments', 'Target segments'),
+                    len(info['target_frames']),
+                ),
+            ]
+            if target_frames:
+                info_lines.append("{}: {}".format(
+                    _t(wm, 'info.target_frames', 'Target frames'),
+                    ", ".join(target_frames),
+                ))
+            if info["eval_now"] is not None:
+                info_lines.append("{}: {:.4f}".format(_t(wm, 'info.value_now', 'Value @ current frame'), info['eval_now']))
+
+            y = sy0 - 16
+            for line in info_lines:
+                _draw_text_clipped_left(info_x, y, info_w, line, size=info_size, color=C["info_text"], pad=2)
+                y -= info_step
+            target_summary = _t(
+                wm,
+                'info.apply_targets',
+                'Apply targets: {segments} segment(s) on {channels} channel(s)',
+            ).format(segments=target_segments, channels=target_channels)
+            _draw_text_clipped_left(info_x, y0 + 4, info_w, target_summary, size=info_size, color=C["info_footer_text"], pad=2)
+        else:
+            _draw_text_clipped_left(
+                info_x,
+                sy0 - 16,
+                info_w,
+                _t(wm, "info.no_selected_keys", "No selected keys."),
+                size=14,
+                color=C["info_empty_text"],
+                pad=2,
+            )
 
     gpu.state.blend_set('NONE')
 # ---------- Redraw timer ----------
@@ -2568,36 +2539,38 @@ class TLFC_OT_apply_curve(bpy.types.Operator):
 
     def execute(self, context):
         wm = context.window_manager
-        _mode_val = getattr(wm, 'tlfc_sidebar_mode', _prop_default("tlfc_sidebar_mode"))
-        if _mode_val == 'ELASTIC':
+        mode = getattr(wm, 'tlfc_sidebar_mode', _prop_default("tlfc_sidebar_mode"))
+        if mode == 'ELASTIC':
             amplitude = _clamp_prop("tlfc_elastic_amplitude", getattr(wm, 'tlfc_elastic_amplitude', _prop_default("tlfc_elastic_amplitude")))
             period = _clamp_prop("tlfc_elastic_period", getattr(wm, 'tlfc_elastic_period', _prop_default("tlfc_elastic_period")))
             ease_mode = _normalize_elastic_ease_mode(getattr(wm, 'tlfc_elastic_ease_mode', _prop_default("tlfc_elastic_ease_mode")))
-            pairs = 0
-            curves = set()
-            for fc, k0, k1 in _iter_selected_segments(context):
-                if _apply_elastic_to_segment(fc, k0, k1, amplitude, period, ease_mode=ease_mode):
-                    fc.update()
-                    pairs += 1
-                    curves.add(id(fc))
-            if pairs == 0:
-                self.report({'WARNING'}, _t(wm, "report.no_selected_pairs", "No selected keyframe pairs found to apply"))
-                return {'CANCELLED'}
-            self.report({'INFO'}, _t(wm, "report.baked_elastic", "Baked elastic curve to {pairs} segment(s) on {curves} F-curve(s)").format(pairs=pairs, curves=len(curves)))
-            return {'FINISHED'}
-        h1x, h1y = wm.tlfc_h1x, wm.tlfc_h1y
-        h2x, h2y = wm.tlfc_h2x, wm.tlfc_h2y
+        else:
+            h1x, h1y = wm.tlfc_h1x, wm.tlfc_h1y
+            h2x, h2y = wm.tlfc_h2x, wm.tlfc_h2y
+
         pairs = 0
-        curves = set()
+        curves = {}
         for fc, k0, k1 in _iter_selected_segments(context):
-            if _apply_editor_curve_to_segment(k0, k1, h1x, h1y, h2x, h2y):
-                fc.update()
+            if mode == 'ELASTIC':
+                applied = _apply_elastic_to_segment(k0, k1, amplitude, period, ease_mode=ease_mode)
+            else:
+                applied = _apply_editor_curve_to_segment(k0, k1, h1x, h1y, h2x, h2y)
+            if applied:
                 pairs += 1
-                curves.add(id(fc))
+                curves[id(fc)] = fc
+
         if pairs == 0:
             self.report({'WARNING'}, _t(wm, "report.no_selected_pairs", "No selected keyframe pairs found to apply"))
             return {'CANCELLED'}
-        self.report({'INFO'}, _t(wm, "report.applied_curve", "Applied curve to {pairs} segment(s) on {curves} F-curve(s)").format(pairs=pairs, curves=len(curves)))
+
+        for fc in curves.values():
+            fc.update()
+
+        if mode == 'ELASTIC':
+            message = _t(wm, "report.baked_elastic", "Baked elastic curve to {pairs} segment(s) on {curves} F-curve(s)")
+        else:
+            message = _t(wm, "report.applied_curve", "Applied curve to {pairs} segment(s) on {curves} F-curve(s)")
+        self.report({'INFO'}, message.format(pairs=pairs, curves=len(curves)))
         return {'FINISHED'}
 
 
@@ -2663,7 +2636,7 @@ class TLFC_OT_read_curve(bpy.types.Operator):
     bl_description = "Read curve settings from the selected keyframe segment"
 
     def execute(self, context):
-        seg = _segment_from_selected_key(context, _selected_fcurves_with_selected_keys(context))
+        seg = _selected_segment_info(context, _selected_fcurves_with_selected_keys(context))
         if seg is None:
             self.report({'WARNING'}, _t(context.window_manager, "report.need_selected_key_with_next", "Need a selected key with a next keyframe"))
             return {'CANCELLED'}
@@ -2672,10 +2645,7 @@ class TLFC_OT_read_curve(bpy.types.Operator):
         k1 = seg.get("k1")
         is_elastic = False
         try:
-            if k0 and getattr(k0, "interpolation", "") == 'ELASTIC':
-                is_elastic = True
-            elif k1 and getattr(k1, "interpolation", "") == 'ELASTIC':
-                is_elastic = True
+            is_elastic = bool(k0 and getattr(k0, "interpolation", "") == 'ELASTIC')
         except Exception:
             is_elastic = False
 
@@ -3033,7 +3003,7 @@ def register():
     )
     bpy.types.WindowManager.tlfc_show_info = bpy.props.BoolProperty(
         name="Toggle Info",
-        description="Show selected curve diagnostics under the graph area",
+        description="Show selected channel and application target details under the graph",
         default=TLFC_PROPERTY_DEFAULTS["tlfc_show_info"],
     )
     bpy.types.WindowManager.tlfc_display_size = bpy.props.FloatProperty(
