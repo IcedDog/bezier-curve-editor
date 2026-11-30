@@ -1,10 +1,10 @@
 bl_info = {
-    "name": "Bezier Curve Editor Overlay",
+    "name": "Bezier Curve Editor",
     "author": "IcedDog",
-    "version": (1, 0, 0),
+    "version": (2, 0, 0),
     "blender": (4, 2, 0),
-    "location": "Dope Sheet / Graph Editor > Sidebar",
-    "description": "Bezier curve overlay editor for Timeline keyframe easing",
+    "location": "Timeline / Dope Sheet / Graph Editor > Header",
+    "description": "Bezier curve editor for keyframe easing",
     "category": "Animation",
 }
 
