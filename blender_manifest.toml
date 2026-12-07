@@ -11,4 +11,4 @@ blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [build]
-paths_exclude_pattern = [".git/", ".gitignore", ".agents/", "__pycache__/", "*.zip"]
+paths_exclude_pattern = [".git/", ".gitignore", ".agents/", "__pycache__/", "*.zip", "tests/"]

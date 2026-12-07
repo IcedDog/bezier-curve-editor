@@ -10,3 +10,5 @@ Thumbs.db
 *.blend2
 *.log
 *.zip
+tests/
+dist/

@@ -37,6 +37,14 @@ TLFC_PROPERTY_DEFAULTS = {
 	"tlfc_view_zoom": 1.0,
 	"tlfc_view_pan_x": 0.0,
 	"tlfc_view_pan_y": 0.0,
+	# Stagger curve from (0, 1) = first item to (1, 0) = last item; x is its share of the spread.
+	"tlfc_stagger_h1x": 0.333,
+	"tlfc_stagger_h1y": 0.667,
+	"tlfc_stagger_h2x": 0.667,
+	"tlfc_stagger_h2y": 0.333,
+	"tlfc_stagger_align": "FIRST",
+	"tlfc_stagger_range": "SELECTION",
+	"tlfc_stagger_frames": 10.0,
 }
 
 TLFC_PROPERTY_RANGES = {
@@ -114,6 +122,9 @@ TLFC_COLORS = {
 	"panel_bg": (0.08, 0.09, 0.11, 1.0),
 	"panel_border": (0.65, 0.68, 0.74, 1.0),
 	"panel_border_hover": (0.90, 0.74, 0.42, 1.0),
+	"tooltip_bg": (0.10, 0.10, 0.10, 0.98),
+	"tooltip_border": (0.0, 0.0, 0.0, 1.0),
+	"tooltip_text": (0.90, 0.90, 0.90, 1.0),
 
 
 
@@ -180,7 +191,4 @@ def _pref_float(name, default=0.0):
     return float(getattr(prefs, name, default))
 
 
-def _t(wm, key, default=None):
-    del wm
-    msgid = str(default if default is not None else key)
-    return bpy.app.translations.pgettext(msgid)
+_t = bpy.app.translations.pgettext

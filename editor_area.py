@@ -1,5 +1,6 @@
 """Blender editor regions, area sessions, and canvas input routing."""
 
+import json
 import math
 import time
 from contextlib import contextmanager
@@ -18,11 +19,14 @@ _window_inputs = {}
 
 
 DEFAULT_SPLIT = 0.65
+STAGGER_HANDLES = ("tlfc_stagger_h1x", "tlfc_stagger_h1y", "tlfc_stagger_h2x", "tlfc_stagger_h2y")
+TOOLTIP_DELAY = 0.5
 CONTROL_ROWS = 3
 
 
 def compact_canvas(width, height, scale):
-    return width >= 220 and height < max(190, 125 * scale)
+    # Wide, short areas put the controls beside the graph instead of under it.
+    return width >= 220 and height < max(190, 170 * scale)
 
 
 def compact_controls_width(width, height, scale):
@@ -34,7 +38,7 @@ def compact_controls_width(width, height, scale):
 def canvas_metrics(width, height, scale):
     pad = min(12, width / 10)
     gap = max(3, int(4 * scale))
-    apply_h = max(22, int(26 * scale))
+    apply_h = max(22, min(int(26 * scale), int(height * 0.09)))
     row_h = max(16, int(20 * scale))
     tab_h = max(14, int(16 * scale))
     compact = compact_canvas(width, height, scale)
@@ -56,6 +60,32 @@ def canvas_metrics(width, height, scale):
 def preset_metrics(width, scale, pad):
     tile = max(38, int(46 * scale))
     return tile, min(200, width * 0.60), tile + 2 * pad
+
+
+def preset_grid(width, height, count, tile, gap):
+    """(cols, tile_w, tile_h): the biggest tiles that show every preset, filling the width.
+
+    Falls back to minimum-height rows that scroll when even the smallest tiles don't fit.
+    """
+    best = None
+    for cols in range(1, max(1, count) + 1):
+        tile_w = (width - gap * (cols - 1)) / cols
+        if tile_w < tile:
+            break
+        rows = max(1, math.ceil(count / cols))
+        tile_h = min(tile_w, (height - gap * (rows - 1)) / rows, 3 * tile)
+        # Skip very wide strips; another column count gives a better preview.
+        if tile_h >= tile and tile_w <= 2 * tile_h and (best is None or tile_h > best[2]):
+            best = cols, tile_w, tile_h
+    if best:
+        return best
+    cols = max(1, int((width + gap) // (tile + gap)))
+    tile_w = (width - gap * (cols - 1)) / cols
+    if height < tile:
+        return cols, tile_w, tile
+    # Whole rows that fill the height exactly, so no strip is left under the last row.
+    rows = int((height + gap) // (tile + gap))
+    return cols, tile_w, min(1.3 * tile_w, (height - gap * (rows - 1)) / rows)
 
 
 def square_divider(width, height, scale):
@@ -120,6 +150,18 @@ class Dock:
     fit_on_draw: bool = False
     preset_row: int = 0
     tween: GraphTween = field(default_factory=GraphTween)
+    hover_id: str = ""
+    hover_since: float = 0.0
+    # Stagger tab preview: (first, last) frame of each selected object or bone, in channel order.
+    stagger_spans: list = field(default_factory=list)
+    stagger_checked: float = 0.0
+    # Window position on the Bezier curve under the pointer, where a double-click adds a point.
+    curve_hover: tuple | None = None
+
+    def animating(self, now):
+        """A preset ball is moving, or a tooltip is about to appear."""
+        return self.hover_id.startswith("preset:") or (
+            bool(self.hover_id) and now - self.hover_since < TOOLTIP_DELAY + 0.1)
 
 
 _docks = {}
@@ -142,9 +184,58 @@ def settings_for_dock(wm, dock):
     return wm.tlfc_editor_states.get(str(dock.area)) if dock else None
 
 
+_last_area = None  # Area pointer of the curve editor the user last worked in.
+
+# The curve itself, as opposed to view and display settings.
+CURVE_STATE = ("tlfc_sidebar_mode", "tlfc_h1x", "tlfc_h1y", "tlfc_h2x", "tlfc_h2y",
+               "tlfc_elastic_amplitude", "tlfc_elastic_period", "tlfc_elastic_ease_mode",
+               "tlfc_bounce_ease_mode", "tlfc_points") + STAGGER_HANDLES + (
+               "tlfc_stagger_align", "tlfc_stagger_range", "tlfc_stagger_frames")
+
+
+def _set_curve(state, values):
+    for name, value in values.items():
+        if name in CURVE_STATE:
+            try:
+                setattr(state, name, value)
+            except (TypeError, ValueError):
+                pass  # A file from another version may hold a value this one doesn't know.
+
+
+def _saved_curve(scene):
+    try:
+        values = json.loads(scene.tlfc_saved_curve or "{}")
+    except ValueError:
+        return {}
+    return values if isinstance(values, dict) else {}
+
+
+def _dock_for_source(context):
+    """From a Dope Sheet or Graph Editor (Alt+E, F3): the editor docked to it, else the last one used."""
+    area = context.area
+    if area is not None:
+        for dock in _docks.values():
+            if dock.source == area.as_pointer():
+                return dock
+    return _docks.get(_last_area)
+
+
 def editor_settings(context):
     wm = context.window_manager
-    return settings_for_dock(wm, active_dock(context)) or wm
+    dock = active_dock(context) if is_curve_editor(context.area) else _dock_for_source(context)
+    return settings_for_dock(wm, dock) or wm
+
+
+def remember_curve(wm):
+    """Store the last-used editor's curve on its scene, which is saved in the .blend.
+
+    The WindowManager can't hold it: Blender keeps the running one when a file opens.
+    """
+    dock = _docks.get(_last_area)
+    state = settings_for_dock(wm, dock)
+    window = next((w for w in wm.windows if dock and w.as_pointer() == dock.window), None)
+    if state and window:
+        window.scene.tlfc_saved_curve = json.dumps({name: getattr(state, name) for name in CURVE_STATE})
 
 
 def _header_height(area, ui_scale):
@@ -257,6 +348,9 @@ def _bind_dock(window, area, source, previous_type, wm, *, fit=False):
     state = states.add()
     state.name = str(dock.area)
     state.tlfc_display_size = wm.tlfc_display_size
+    # Start from the curve in use, else the one saved in the file, not the default.
+    last = settings_for_dock(wm, _docks.get(_last_area))
+    _set_curve(state, {name: getattr(last, name) for name in CURVE_STATE} if last else _saved_curve(window.scene))
     _docks[dock.area] = dock
     area.tag_redraw()
     return dock
@@ -412,30 +506,101 @@ def _tag_redraw_dopesheet():
                     area.tag_redraw()
 
 
-def _invoke_overlay_button(context, op, kwargs, shift=False):
+def _invoke_overlay_button(context, op, kwargs, event):
     wm = editor_settings(context)
+    # Python calls skip the undo stack unless asked; keyframe edits must be undoable.
+    undo = 'EXEC_DEFAULT', True
     if op == "zoom":
         bpy.ops.tlfc.editor_zoom(mode=kwargs.get("mode", "CENTER"))
     elif op == "preset_save":
         bpy.ops.tlfc.save_preset()
     elif op == "preset_apply":
-        bpy.ops.tlfc.use_preset(idx=int(kwargs['idx']), delete=shift)
+        bpy.ops.tlfc.use_preset('INVOKE_DEFAULT', True, idx=int(kwargs['idx']), delete=event.shift)
     elif op == "toggle_auto":
         wm.tlfc_auto_apply = not wm.tlfc_auto_apply
     elif op == "apply":
-        bpy.ops.tlfc.apply_curve()
+        handles = 'FIRST' if event.alt else 'SECOND' if event.ctrl else 'BOTH'
+        bpy.ops.tlfc.apply_curve(*undo, handles=handles)
     elif op == "interp":
-        bpy.ops.tlfc.set_interpolation(mode=kwargs.get("mode", "LINEAR"))
+        bpy.ops.tlfc.set_interpolation(*undo, mode=kwargs.get("mode", "LINEAR"))
     elif op == "mirror":
-        bpy.ops.tlfc.mirror_curve()
+        bpy.ops.tlfc.mirror_curve(*undo)
     elif op == "reset":
-        bpy.ops.tlfc.reset_curve()
+        bpy.ops.tlfc.reset_curve(*undo)
     elif op == "read":
         bpy.ops.tlfc.read_curve()
+    elif op == "stagger":
+        bpy.ops.tlfc.stagger_keys(*undo)
+    elif op == "stagger_align":
+        wm.tlfc_stagger_align = kwargs["mode"]
+    elif op == "stagger_range":
+        if kwargs["mode"] == 'FRAMES' and wm.tlfc_stagger_range == 'FRAMES':
+            bpy.ops.tlfc.stagger_frames('INVOKE_DEFAULT')  # Second click: type the frame count.
+        wm.tlfc_stagger_range = kwargs["mode"]
     elif op == "toggle_speed":
         wm.tlfc_show_speed = not wm.tlfc_show_speed
     elif op == "set_mode":
         wm.tlfc_sidebar_mode = kwargs.get("mode", "BEZIER")
+
+
+_BUTTON_HINTS = {
+    "apply": "Apply the curve to the selected keyframe segments  ·  Alt: first handle only  ·  Ctrl: second handle only",
+    "mirror": "Mirror the curve (Bezier) or swap Ease In and Ease Out (Elastic, Bounce)",
+    "read": "Copy the curve from the selected keyframe segment",
+    "reset": "Reset this tab's curve to its default",
+    "interp:LINEAR": "Set the selected keys to Linear interpolation",
+    "interp:CONSTANT": "Set the selected keys to Constant interpolation",
+    "preset_save": "Save the current curve as a preset",
+    "stagger": ("Move the selected keys of each object or bone along the stagger curve, "
+                "in channel list order"),
+    "set_mode:STAGGER": "Stagger: offset objects and bones in time along a curve",
+    "stagger_align:FIRST": "Line up each item's first selected key on the curve",
+    "stagger_align:LAST": "Line up each item's last selected key on the curve",
+    "stagger_range:SELECTION": "Spread over the length of the selected keys",
+    "stagger_range:FRAMES": "Spread over a set number of frames  ·  Click again to type the number",
+    "zoom:CENTER": "Reset zoom and pan",
+    "set_mode:BEZIER": "Bezier: shape the ease with two handles",
+    "set_mode:ELASTIC": "Elastic: overshoot and settle like a spring",
+    "set_mode:BOUNCE": "Bounce: drop and bounce to rest",
+    "toggle_speed": "Show or hide the speed of the curve over time",
+}
+_HANDLE_HINTS = {
+    'POINT': "Drag to move the point  ·  Double-click or X: remove it  ·  Ctrl: snap to grid",
+    'POINT_HANDLE': "Drag to shape the curve through the point  ·  Alt: break the tangent  ·  Ctrl: snap to grid",
+    'STAGGER': "Drag to shape the spacing between items  ·  Alt: mirror the other handle  ·  Ctrl: snap",
+    'BEZIER': "Drag to shape the curve  ·  Alt: mirror the other handle  ·  Ctrl: snap to grid  ·  Shift: snap to edges",
+    'h1': "Drag up or down to set the overshoot amplitude  ·  Ctrl: snap to grid",
+    'h2': "Drag sideways to set the oscillation period  ·  Ctrl: snap to grid",
+}
+
+
+def canvas_hint(wm, button_id, handle, over_divider, in_graph, can_place, in_presets, on_curve=False):
+    """Status-bar text for what is under the pointer, so hidden shortcuts are findable."""
+    if button_id.startswith("preset:"):
+        from .curve_ops import _load_presets
+        presets, idx = _load_presets(), int(button_id[7:])
+        name = presets[idx]["name"] if idx < len(presets) else ""
+        return _t("{name}  ·  Click: use  ·  Shift+Click: delete  ·  Right-click: rename and color").format(name=name)
+    if button_id == "toggle_auto":
+        return _t("Auto Apply is ON: curve edits change the selected keys immediately" if wm.tlfc_auto_apply
+                  else "Auto Apply is OFF: curve edits change the keys only when you press Apply Curve")
+    if button_id:
+        return _t(_BUTTON_HINTS.get(button_id, "")) or None
+    if handle and wm.tlfc_sidebar_mode == 'BEZIER' and handle[0] in 'plr' and handle[1:].isdigit():
+        return _t(_HANDLE_HINTS['POINT' if handle[0] == 'p' else 'POINT_HANDLE'])
+    if handle:
+        mode = wm.tlfc_sidebar_mode
+        return _t(_HANDLE_HINTS[mode if mode in {'BEZIER', 'STAGGER'} else handle])
+    if over_divider:
+        return _t("Drag to resize the preset column; drag it fully right to hide it")
+    if on_curve:
+        return _t("Double-click: add a point here  ·  Middle-drag: pan  ·  Wheel: zoom")
+    if in_graph:
+        return _t("Click: move the nearest handle here  ·  Middle-drag: pan  ·  Wheel: zoom" if can_place
+                  else "Middle-drag: pan  ·  Wheel: zoom")
+    if in_presets:
+        return _t("Wheel: scroll presets")
+    return None
 
 
 def redraw_timer():
@@ -467,10 +632,20 @@ def redraw_timer():
                 has_areas = True
                 _start_canvas_input(context, window)
             for area in areas.values():
-                area.tag_redraw()
                 with context.temp_override(window=window, area=area, region=None):
                     dock = active_dock(context)
-                busy |= dock.tween.active(now) or settings_for_dock(wm, dock).tlfc_hover_sidebar
+                state = settings_for_dock(wm, dock)
+                if state and state.tlfc_sidebar_mode == 'STAGGER' and now - dock.stagger_checked > 0.4:
+                    # The preview follows the key selection, which changes outside this editor.
+                    dock.stagger_checked = now
+                    spans = _stagger_spans(context, window, area)
+                    if spans != dock.stagger_spans:
+                        dock.stagger_spans = spans
+                        area.tag_redraw()
+                # Input events already redraw; only tweens, preset balls and tooltips need frames.
+                if dock.tween.active(now) or dock.animating(now):
+                    busy = True
+                    area.tag_redraw()
         valid_areas = prune_docks(wm, windows)
         ui_map = ns.get(EDITOR_UI_KEY, {})
         for pointer in ui_map.keys() - valid_areas:
@@ -496,6 +671,24 @@ def _draw_source_button(self, setting):
 
 def draw_tlfc_timeline_header(self, context):
     _draw_source_button(self, "tlfc_show_timeline_header_button")
+
+
+def _stagger_spans(context, window, area):
+    from .curve_ops import stagger_groups
+    try:
+        with context.temp_override(window=window, area=area, region=None):
+            return [(first, last) for _curves, first, last in stagger_groups(context)]
+    except (RuntimeError, AttributeError):
+        return []
+
+
+def draw_key_menu_items(self, _context):
+    self.layout.separator()
+    self.layout.operator("tlfc.apply_curve")
+    self.layout.operator("tlfc.stagger_keys")
+
+
+_keymaps = []
 
 
 def draw_tlfc_graph_header(self, context):
@@ -534,6 +727,8 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
     _click_origin = None
     _grab_offset = (0.0, 0.0)
     _drag_start = None
+    _segments = None
+    _hint = None
 
     @property
     def _drag(self):
@@ -582,20 +777,34 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
 
     def _leave_canvas(self, context):
         if self._dock:
+            self._dock.curve_hover = None
             state = settings_for_dock(context.window_manager, self._dock)
             if state:
                 _reset_ui_state(state)
             self._drag = None
         self._dock = None
         self._click_origin = self._drag_start = None
+        self._finish_auto_apply()
         self._clear_modal_cursor(context)
+        self._show_hint(context, None)
+
+    def _show_hint(self, context, text):
+        if text != self._hint and context.workspace:
+            self._hint = text
+            context.workspace.status_text_set(text)
+
+    def _finish_auto_apply(self):
+        # Auto-apply edits keys directly while dragging; record them as one undo step.
+        if self._segments is not None:
+            self._segments = None
+            bpy.ops.ed.undo_push(message="Apply Curve")
 
     def _begin_drag(self, wm, handle, mx, my, slop, ui, *, grab_existing=True):
         self._freeze_view(wm, ui['view'])
         self._drag = handle
         if grab_existing:
             self._drag_start = mx, my, slop
-            hx, hy = ui[f'{handle}_abs']
+            hx, hy = ui['handles_abs'][handle]
             self._grab_offset = hx - mx, hy - my
         else:
             self._drag_start = None
@@ -607,6 +816,10 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
             wm.tlfc_elastic_amplitude, wm.tlfc_elastic_period = values
             track = 'elastic'
             values = wm.tlfc_elastic_amplitude, wm.tlfc_elastic_period
+        elif wm.tlfc_sidebar_mode == 'STAGGER':
+            for name, value in zip(STAGGER_HANDLES, values):
+                setattr(wm, name, value)
+            track = 'stagger'
         else:
             wm.tlfc_h1x, wm.tlfc_h1y, wm.tlfc_h2x, wm.tlfc_h2y = values
             track = 'bezier'
@@ -617,7 +830,22 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
         wm = editor_settings(context)
         dx, dy = self._grab_offset if direct else (0.0, 0.0)
         nx, ny = _screen_to_editor(event.mouse_x + dx, event.mouse_y + dy, *ui['rect_abs'], *ui['view'])
-        if wm.tlfc_sidebar_mode == 'ELASTIC':
+        if wm.tlfc_sidebar_mode == 'STAGGER':
+            scale, shift, margin, low = ui['stagger_map']
+            nx = (nx - margin) / (1 - 2 * margin) / scale - shift
+            ny = (ny - low) / (1 - margin - low)
+            if event.ctrl:
+                nx, ny = _snap_grid(nx, ny, wm.tlfc_grid_subdiv)
+            # Heights stay inside the item range so every item has one place on the curve.
+            ny = _clamp01(ny)
+            first = 'tlfc_stagger_h1' if handle == 'h1' else 'tlfc_stagger_h2'
+            other = 'tlfc_stagger_h2' if handle == 'h1' else 'tlfc_stagger_h1'
+            setattr(wm, first + 'x', nx)
+            setattr(wm, first + 'y', ny)
+            if event.alt:  # Symmetric spacing: the other handle mirrors through the center.
+                setattr(wm, other + 'x', 1.0 - nx)
+                setattr(wm, other + 'y', 1.0 - ny)
+        elif wm.tlfc_sidebar_mode == 'ELASTIC':
             nx, ny = _clamp01(nx), _clamp01(ny)
             if event.ctrl:
                 nx, ny = _snap_grid(nx, ny, wm.tlfc_grid_subdiv)
@@ -627,26 +855,48 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
                 period = 1.0 - nx if wm.tlfc_elastic_ease_mode == 'EASE_IN' else nx
                 wm.tlfc_elastic_period = _unit_to_prop("tlfc_elastic_period", period)
         else:
-            nx, ny = _constrain_handle(handle, nx, ny)
+            from .curve_ops import clamp_curve, curve_points, set_curve_points
             if event.ctrl:
                 nx, ny = _snap_grid(nx, ny, wm.tlfc_grid_subdiv)
             if event.shift:
                 nx, ny = _snap_edge(nx, ny, wm.tlfc_snap_threshold)
-            nx, ny = _constrain_handle(handle, nx, ny)
-            if handle == 'h1':
-                wm.tlfc_h1x, wm.tlfc_h1y = nx, ny
-            else:
-                wm.tlfc_h2x, wm.tlfc_h2y = nx, ny
+            handles = [wm.tlfc_h1x, wm.tlfc_h1y, wm.tlfc_h2x, wm.tlfc_h2y]
+            points = [list(p) for p in curve_points(wm)]
+            if handle in {'h1', 'h2'}:
+                mine = 0 if handle == 'h1' else 2
+                handles[mine:mine + 2] = _constrain_handle(handle, nx, ny)
+                if event.alt:  # Alt keeps the curve symmetric: the other handle mirrors through the center.
+                    handles[2 - mine:4 - mine] = _constrain_handle('h2' if handle == 'h1' else 'h1', 1.0 - nx, 1.0 - ny)
+            elif handle[1:].isdigit() and int(handle[1:]) < len(points):
+                point = points[int(handle[1:])]
+                if handle[0] == 'p':  # Moving a point carries its handles along.
+                    point[0], point[1] = nx, ny
+                else:
+                    dx, dy = nx - point[0], ny - point[1]
+                    mine, other = (2, 4) if handle[0] == 'l' else (4, 2)
+                    point[mine], point[mine + 1] = dx, dy
+                    length, reach = math.hypot(point[other], point[other + 1]), math.hypot(dx, dy)
+                    if not event.alt and reach > 1e-9:
+                        # Aligned, like Blender's handles: the other side turns too and keeps its length.
+                        point[other], point[other + 1] = -dx / reach * length, -dy / reach * length
+            (wm.tlfc_h1x, wm.tlfc_h1y, wm.tlfc_h2x, wm.tlfc_h2y), points = clamp_curve(handles, points)
+            set_curve_points(wm, points)
 
         if direct:
             now = time.perf_counter()
             if wm.tlfc_sidebar_mode == 'ELASTIC':
                 self._dock.tween.snap('elastic', (wm.tlfc_elastic_amplitude, wm.tlfc_elastic_period), now)
+            elif wm.tlfc_sidebar_mode == 'STAGGER':
+                self._dock.tween.snap('stagger', tuple(getattr(wm, name) for name in STAGGER_HANDLES), now)
             else:
                 self._dock.tween.snap('bezier', (wm.tlfc_h1x, wm.tlfc_h1y, wm.tlfc_h2x, wm.tlfc_h2y), now)
         area.tag_redraw()
-        if wm.tlfc_auto_apply:
-            bpy.ops.tlfc.apply_curve()
+        if wm.tlfc_auto_apply and wm.tlfc_sidebar_mode != 'STAGGER':
+            from .curve_ops import apply_editor_curve, selected_segment_refs
+            # Find the selected segments once per gesture, not on every mouse move.
+            if self._segments is None:
+                self._segments = selected_segment_refs(context)
+            apply_editor_curve(wm, self._segments)
             _tag_redraw_dopesheet()
 
     def _update_cursor(self, context, wm):
@@ -654,7 +904,7 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
             cursor = 'MOVE_X'
         elif self._drag == 'pan':
             cursor = 'SCROLL_XY'
-        elif self._drag in {'h1', 'h2'}:
+        elif self._drag not in {None, 'pan', 'divider'}:
             cursor = 'HAND_CLOSED'
         elif wm.tlfc_hover_handle:
             cursor = 'HAND'
@@ -707,6 +957,9 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
         mx, my = event.mouse_x, event.mouse_y
         canvas = ui['panel_rect_abs']
         on_canvas = _point_in_rect(mx, my, canvas)
+        if on_canvas:
+            global _last_area
+            _last_area = self._dock.area
         if on_canvas and event.type in {'T', 'N'} and event.value == 'PRESS':
             return {'RUNNING_MODAL'}
         in_graph = on_canvas and _point_in_rect(mx, my, ui["rect_abs"])
@@ -715,6 +968,7 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
         if not on_canvas and not self._drag and not self._click_origin and not wm.tlfc_pressed_button:
             _reset_ui_state(wm)
             self._clear_modal_cursor(context)
+            self._show_hint(context, None)
             if was_hovering:
                 area.tag_redraw()
             return {'PASS_THROUGH'}
@@ -723,21 +977,64 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
         over_divider = on_canvas and _point_in_rect(mx, my, ui["divider_abs"])
         nearest, distance_sq = None, math.inf
         if on_canvas and ui["mode"] == wm.tlfc_sidebar_mode and not (over_divider or button):
-            for handle in ('h1', 'h2'):
-                pos = ui[f"{handle}_abs"]
+            for handle, pos in ui['handles_abs'].items():
                 if pos is not None:
                     d = (mx - pos[0]) ** 2 + (my - pos[1]) ** 2
                     if d < distance_sq:
                         nearest, distance_sq = handle, d
         grab_radius = max(HANDLE_HIT_RADIUS_PX, 8 * wm.tlfc_display_size)
         over_handle = nearest if distance_sq <= grab_radius ** 2 else None
-        can_place = in_graph and wm.tlfc_sidebar_mode == 'BEZIER' and _pref_bool("tlfc_place_handle", True)
+        hit = max(HANDLE_HIT_RADIUS_PX, 8 * wm.tlfc_display_size) ** 2
+        # The nearest spot on the Bezier curve, for double-click to add a point there.
+        on_curve = None
+        if in_graph and not over_handle and wm.tlfc_sidebar_mode == 'BEZIER' and ui.get('curve_abs'):
+            on_curve = min(ui['curve_abs'], key=lambda c: (c[0] - mx) ** 2 + (c[1] - my) ** 2)
+            if (on_curve[0] - mx) ** 2 + (on_curve[1] - my) ** 2 > hit:
+                on_curve = None
+        self._dock.curve_hover = on_curve[:2] if on_curve and not self._drag else None
+        can_place = (in_graph and not on_curve and wm.tlfc_sidebar_mode in {'BEZIER', 'STAGGER'}
+                     and _pref_bool("tlfc_place_handle", True))
         wm.tlfc_hover_divider = over_divider or self._drag == 'divider'
-        wm.tlfc_hover_handle = self._drag if self._drag in {'h1', 'h2'} else over_handle or ""
+        wm.tlfc_hover_handle = self._drag if self._drag not in {None, 'pan', 'divider'} else over_handle or ""
         wm.tlfc_hover_button = button["id"] if button else ""
         self._update_cursor(context, wm)
+        in_presets = bool(ui['presets_rect_abs']) and _point_in_rect(mx, my, ui['presets_rect_abs'])
+        self._show_hint(context, canvas_hint(wm, wm.tlfc_hover_button, wm.tlfc_hover_handle,
+                                             over_divider, in_graph, can_place, in_presets, bool(on_curve)))
+
+        point_hovered = wm.tlfc_sidebar_mode == 'BEZIER' and (over_handle or "").startswith('p')
+        double = False
+        if event.type == 'LEFTMOUSE' and event.value in {'PRESS', 'DOUBLE_CLICK'} and in_graph:
+            # Blender's DOUBLE_CLICK can go to another modal handler first; time the two presses too.
+            now, last = time.perf_counter(), getattr(self, "_last_press", None)
+            slop = 6 * context.preferences.system.ui_scale
+            double = event.value == 'DOUBLE_CLICK' or bool(
+                last and now - last[0] < context.preferences.inputs.mouse_double_click_time / 1000
+                and (mx - last[1]) ** 2 + (my - last[2]) ** 2 <= slop ** 2)
+            self._last_press = None if double else (now, mx, my)
+        add_point = double and on_curve
+        remove_point = point_hovered and not self._drag and (
+            double or (event.type in {'X', 'DEL'} and event.value == 'PRESS'))
+        if add_point or remove_point:
+            from .curve_ops import _auto_apply, add_curve_point, clamp_curve, curve_points, set_curve_points
+            handles, points = (wm.tlfc_h1x, wm.tlfc_h1y, wm.tlfc_h2x, wm.tlfc_h2y), curve_points(wm)
+            if add_point:
+                handles, points = add_curve_point(handles, points, on_curve[2], on_curve[3])
+            elif int(over_handle[1:]) < len(points):  # The hover map can lag a redraw behind.
+                points.pop(int(over_handle[1:]))
+            (wm.tlfc_h1x, wm.tlfc_h1y, wm.tlfc_h2x, wm.tlfc_h2y), points = clamp_curve(handles, points)
+            set_curve_points(wm, points)
+            self._dock.tween.snap('bezier', (wm.tlfc_h1x, wm.tlfc_h1y, wm.tlfc_h2x, wm.tlfc_h2y), time.perf_counter())
+            if wm.tlfc_auto_apply:
+                _auto_apply(context, wm)
+                bpy.ops.ed.undo_push(message="Apply Curve")
+                _tag_redraw_dopesheet()
+            self._click_origin = None
+            area.tag_redraw()
+            return {'RUNNING_MODAL'}
 
         if event.type == 'ESC' and event.value == 'PRESS' and (self._drag or self._click_origin):
+            self._finish_auto_apply()
             self._click_origin = self._drag_start = None
             self._drag = None
             _reset_ui_state(wm)
@@ -761,6 +1058,7 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
                 wm.tlfc_pressed_button = ""
             if had_drag:
                 self._drag = self._drag_start = None
+            self._finish_auto_apply()
             if had_press or had_drag or had_click:
                 if not on_canvas:
                     _reset_ui_state(wm)
@@ -777,11 +1075,13 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
                 self._divider_offset = mx - ui["divider_x"]
             elif button:
                 wm.tlfc_pressed_button = button["id"]
-                _invoke_overlay_button(context, button["op"], button["kwargs"], shift=event.shift)
+                _invoke_overlay_button(context, button["op"], button["kwargs"], event)
             elif over_handle:
                 self._begin_drag(wm, over_handle, mx, my, slop, ui)
             elif can_place and nearest:
                 self._click_origin = (mx, my, nearest, slop)
+            elif on_curve:
+                pass  # Keep the first click of a double-click away from the node editor's own select.
             else:
                 return {'PASS_THROUGH'}
             self._update_cursor(context, wm)
@@ -828,7 +1128,7 @@ class TLFC_OT_mouse_edit_curve(bpy.types.Operator):
                     self._click_origin = None
                     self._begin_drag(wm, handle, x, y, slop, ui, grab_existing=False)
                     self._update_cursor(context, wm)
-            if self._drag in {'h1', 'h2'}:
+            if self._drag not in {None, 'pan', 'divider'}:
                 if self._drag_start:
                     x, y, slop = self._drag_start
                     if (mx - x) ** 2 + (my - y) ** 2 <= slop ** 2:
@@ -990,13 +1290,12 @@ class TLFC_AP_addon_preferences(bpy.types.AddonPreferences):
 
     def draw(self, context):
         layout = self.layout
-        wm = context.window_manager if context and context.window_manager else bpy.context.window_manager
         col = layout.column(align=True)
-        col.label(text=_t(wm, "prefs.title", "Bezier Curve Editor Overlay"))
-        col.prop(self, "tlfc_redraw_load_threshold", text=_t(wm, "prefs.redraw_threshold", "Redraw Load Threshold"))
+        col.label(text=_t("Bezier Curve Editor Overlay"))
+        col.prop(self, "tlfc_redraw_load_threshold", text=_t("Redraw Load Threshold"))
         rowB = col.row(align=True)
-        rowB.prop(self, "tlfc_show_timeline_header_button", text=_t(wm, "prefs.show_timeline_button", "Show Timeline Header Button"))
-        rowB.prop(self, "tlfc_show_graph_header_button", text=_t(wm, "prefs.show_graph_button", "Show Graph Header Button"))
+        rowB.prop(self, "tlfc_show_timeline_header_button", text=_t("Show Timeline Header Button"))
+        rowB.prop(self, "tlfc_show_graph_header_button", text=_t("Show Graph Header Button"))
 
 
 def _curve_properties():
@@ -1044,6 +1343,7 @@ def _curve_properties():
                 ('BEZIER',  'Bezier',  'Bezier curve editor'),
                 ('ELASTIC', 'Elastic', 'Elastic ease-out editor'),
                 ('BOUNCE', 'Bounce', ''),
+                ('STAGGER', 'Stagger', 'Offset objects and bones in time along a curve'),
             ],
             default=TLFC_PROPERTY_DEFAULTS["tlfc_sidebar_mode"],
             options={'HIDDEN'},
@@ -1120,6 +1420,29 @@ def _curve_properties():
             default=TLFC_PROPERTY_DEFAULTS["tlfc_view_pan_y"],
             options={'HIDDEN'},
         ),
+        **{name: bpy.props.FloatProperty(default=TLFC_PROPERTY_DEFAULTS[name], options={'HIDDEN'})
+           for name in STAGGER_HANDLES},
+        # Extra Bezier points as JSON: [[x, y, left dx, left dy, right dx, right dy], ...].
+        "tlfc_points": bpy.props.StringProperty(options={'HIDDEN'}),
+        "tlfc_stagger_align": bpy.props.EnumProperty(
+            name="Align",
+            items=[('FIRST', 'First', "Line up each item's first selected key on the curve"),
+                   ('LAST', 'Last', "Line up each item's last selected key on the curve")],
+            default=TLFC_PROPERTY_DEFAULTS["tlfc_stagger_align"],
+            options={'HIDDEN'},
+        ),
+        "tlfc_stagger_range": bpy.props.EnumProperty(
+            name="Range",
+            items=[('SELECTION', 'Selection', "Spread over the length of the selected keys"),
+                   ('FRAMES', 'Frames', "Spread over a set number of frames")],
+            default=TLFC_PROPERTY_DEFAULTS["tlfc_stagger_range"],
+            options={'HIDDEN'},
+        ),
+        "tlfc_stagger_frames": bpy.props.FloatProperty(
+            name="Frames", description="Frames between the first and the last item",
+            default=TLFC_PROPERTY_DEFAULTS["tlfc_stagger_frames"], min=0.0, soft_max=500.0,
+            options={'HIDDEN'},
+        ),
     }
 
 
@@ -1152,24 +1475,40 @@ def register_editor():
     bpy.types.WindowManager.tlfc_editor_states = bpy.props.CollectionProperty(
         type=TLFC_PG_editor_state, options={'SKIP_SAVE'},
     )
+    bpy.types.Scene.tlfc_saved_curve = bpy.props.StringProperty(options={'HIDDEN'})
     bpy.types.DOPESHEET_HT_header.append(draw_tlfc_timeline_header)
     bpy.types.GRAPH_HT_header.append(draw_tlfc_graph_header)
+    bpy.types.DOPESHEET_MT_key.append(draw_key_menu_items)
+    bpy.types.GRAPH_MT_key.append(draw_key_menu_items)
     register_header()
+    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    if keyconfig:  # None in background mode.
+        for name, space in (('Dopesheet', 'DOPESHEET_EDITOR'), ('Graph Editor', 'GRAPH_EDITOR')):
+            keymap = keyconfig.keymaps.new(name=name, space_type=space)
+            _keymaps.append((keymap, keymap.keymap_items.new("tlfc.apply_curve", 'E', 'PRESS', alt=True)))
 
 
 def reset_editor(*, restore=False):
     for window in bpy.context.window_manager.windows:
         if window.as_pointer() in _window_inputs:
             window.cursor_modal_restore()
+            with bpy.context.temp_override(window=window):
+                window.workspace.status_text_set(None)
     _window_inputs.clear()
     reset_docks(bpy.context.window_manager, restore=restore)
 
 
 def unregister_editor():
+    for keymap, item in _keymaps:
+        keymap.keymap_items.remove(item)
+    _keymaps.clear()
     reset_editor(restore=True)
     unregister_header()
     bpy.types.DOPESHEET_HT_header.remove(draw_tlfc_timeline_header)
     bpy.types.GRAPH_HT_header.remove(draw_tlfc_graph_header)
+    bpy.types.DOPESHEET_MT_key.remove(draw_key_menu_items)
+    bpy.types.GRAPH_MT_key.remove(draw_key_menu_items)
     del bpy.types.WindowManager.tlfc_editor_states
+    del bpy.types.Scene.tlfc_saved_curve
     for name in _curve_properties():
         delattr(bpy.types.WindowManager, name)
